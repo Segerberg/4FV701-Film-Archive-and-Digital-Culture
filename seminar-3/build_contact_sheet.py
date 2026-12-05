@@ -4,6 +4,7 @@ import html
 import json
 from datetime import date
 from pathlib import Path
+from urllib.parse import quote
 
 CATEGORIES = {
     "film": ("Film frame", "An image from the film itself, including title cards and intertitles."),
@@ -16,6 +17,7 @@ LEGACY_COLUMNS = {"typ": "type", "tillagd": "added", "manuell": "label", "format
                   "bild": "image"}
 LEGACY_VALUES = {"första": "first", "tom": "blank", "arkivskylt": "slate", "svart": "blank", "titel/text": "film",
                  "annat": "", "oklart": "unclear", "intonad skylt": "faded-in slate"}
+LEGACY_AUTO = {"svart": "black", "tom": "blank", "vit": "white", "återkommande": "recurring", "platt": "blank"}
 GAUGE_LABELS = {"unclear": "Unclear"}
 
 INTRO = (
@@ -36,6 +38,20 @@ def item_metadata(folder: Path, ident: str) -> dict:
         return {}
 
 
+def remote_url(folder: Path, ident: str, fname: str) -> str:
+    name = f"{ident}.thumbs/{Path(fname).name}"
+    p = folder / f"{ident}.json"
+    try:
+        files = json.loads(p.read_text(encoding="utf-8")).get("files", []) if p.exists() else []
+    except (json.JSONDecodeError, OSError):
+        files = []
+    for f in files:
+        if Path(f.get("name", "")).name == Path(fname).name:
+            name = f["name"]
+            break
+    return f"https://archive.org/download/{ident}/{quote(name)}"
+
+
 def frame_format(fmt: str) -> str:
     try:
         w, h = map(int, fmt.lower().split("x"))
@@ -52,12 +68,15 @@ def text(v) -> str:
 
 
 def read_review(path: Path) -> list[dict]:
-    with open(path, encoding="utf-8") as f:
-        rows = [{LEGACY_COLUMNS.get(k, k): v for k, v in r.items()} for r in csv.DictReader(f)]
+    with open(path, encoding="utf-8-sig") as f:
+        rows = [{LEGACY_COLUMNS.get((k or "").strip(), (k or "").strip()): v for k, v in r.items()}
+                for r in csv.DictReader(f)]
     for r in rows:
         for k in ("type", "label", "gauge"):
             v = (r.get(k) or "").strip()
-            r[k] = LEGACY_VALUES.get(v, v)
+            r[k] = LEGACY_VALUES.get(v.lower(), v)
+        flags = [LEGACY_AUTO.get(t.strip(), t.strip()) for t in (r.get("auto") or "").split(",") if t.strip()]
+        r["auto"] = "recurring" if "recurring" in flags else (flags[0] if flags else "")
         r["tags"] = ";".join(LEGACY_VALUES.get(t, t) for t in (r.get("tags") or "").split(";") if t)
     return [r for r in rows if r.get("type", "first") in ("first", "")]
 
@@ -101,7 +120,7 @@ def main():
         imgdir.mkdir(parents=True, exist_ok=True)
     a.out.mkdir(parents=True, exist_ok=True)
 
-    items, missing = [], 0
+    items, missing, index = [], 0, None
     for r in rows:
         ident = r["identifier"]
         fname = first_file.get(ident) or Path(r.get("image", "")).name
@@ -111,10 +130,26 @@ def main():
             if not fname:
                 missing += 1
                 continue
-            src = f"https://archive.org/download/{ident}/{fname}"
+            src = remote_url(a.metadata, ident, fname)
         else:
-            source = a.thumbnails / ident / fname if fname else Path(r.get("image", ""))
-            if not source.is_file():
+            candidates = [a.thumbnails / ident / fname] if fname else []
+            if r.get("image"):
+                candidates += [Path(r["image"]), a.thumbnails / ident / Path(r["image"]).name,
+                               a.review.parent / r["image"]]
+            candidates.append(a.thumbnails / f"{ident}.jpg")
+            source = next((c for c in candidates if c.is_file()), None)
+            if source is None:
+                if index is None:
+                    index = {}
+                    for root in {a.thumbnails, Path("ia_thumbs"), Path("thumbnails")}:
+                        if root.is_dir():
+                            for q in root.rglob("*.jpg"):
+                                index.setdefault(q.name, q)
+                names = [n for n in (fname, Path(r.get("image", "")).name) if n]
+                source = next((index[n] for n in names if n in index), None)
+            if source is None:
+                if not missing:
+                    print(f"Image not found for {ident}. Tried: " + ", ".join(str(c) for c in candidates))
                 missing += 1
                 continue
             target = imgdir / f"{ident}.jpg"
@@ -274,6 +309,8 @@ HTML = r"""<!DOCTYPE html>
   <p class="note">All figures are computed from the manual classification. Periods refer to the date each item
   was added to the Internet Archive, not when the film was shot. Ranges in brackets are 95 % Wilson confidence
   intervals. Click a segment to see those images in the contact sheet.</p>
+  <p class="note">The periods follow how the collection was uploaded and digitised rather than equal spans of years:</p>
+  <ul class="note" id="periodnotes"></ul>
   <div class="stats" id="stats"></div>
 
   <h2 class="part" id="sheet">Contact sheet</h2>
@@ -320,8 +357,13 @@ const gauges = [...GORDER, ...new Set(DATA.map(d => d.g))].filter((g, i, a) => g
 document.getElementById("gauge").innerHTML = `<option value="">All film gauges</option>` +
   `<option value="__any">Any gauge identified</option>` + gauges.map(g => `<option>${g}</option>`).join("");
 if (!gauges.length) document.getElementById("gauge").hidden = true;
-const PERIODS = [["2002–2011", 2002, 2011], ["2012–2015", 2012, 2015], ["2016–2019", 2016, 2019],
-                 ["2020–2023", 2020, 2023], ["2024–2026", 2024, 2026]];
+const PERIODS = [
+  ["2002–2008", 2002, 2011, "Early, small uploads, mostly older video transfers with the film edges cropped."],
+  ["2012–2015", 2012, 2015, "The first mass uploads. Nearly every item has an animated GIF."],
+  ["2016–2018", 2016, 2019, "Uploads after the Internet Archive stopped making GIFs."],
+  ["2020", 2020, 2022, "A single mass upload where the Prelinger Archives slate is burnt into the file."],
+  ["2023–2026", 2023, 2026, "New scans where the film edges and perforations are visible; from 2026 often with a faded-in slate."]];
+document.getElementById("periodnotes").innerHTML = PERIODS.map(([p, , , t]) => `<li><strong>${p}</strong>: ${t}</li>`).join("");
 const periodOf = y => { const n = +y; for (const [p, lo, hi] of PERIODS) if (n >= lo && n <= hi) return p; return "Unknown"; };
 DATA.forEach(d => d.p = periodOf(d.y));
 const periodsUsed = [...PERIODS.map(p => p[0]), "Unknown"].filter(p => DATA.some(d => d.p === p));
